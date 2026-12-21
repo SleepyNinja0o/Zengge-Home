@@ -4,40 +4,37 @@ from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.backends import default_backend
 import binascii
 import requests
-import logging
-import asyncio
 import hashlib
-import urllib
-import json
+import urllib.parse
 import uuid
 import time
-import aiohttp
+
+#: Seconds to wait for the Zengge cloud before giving up.
+REQUEST_TIMEOUT = 15
 
 MAGICHUE_COUNTRY_SERVERS = [{'nationName': 'Australian', 'nationCode': 'AU', 'serverApi': 'oameshcloud.magichue.net:8081/MeshClouds/', 'brokerApi': 'oa.meshbroker.magichue.net'}, {'nationName': 'Avalon', 'nationCode': 'AL', 'serverApi': 'ttmeshcloud.magichue.net:8081/MeshClouds/', 'brokerApi': 'tt.meshbroker.magichue.net'}, {'nationName': 'China', 'nationCode': 'CN', 'serverApi': 'cnmeshcloud.magichue.net:8081/MeshClouds/', 'brokerApi': 'cn.meshbroker.magichue.net'}, {'nationName': 'England', 'nationCode': 'GB', 'serverApi': 'eumeshcloud.magichue.net:8081/MeshClouds/', 'brokerApi': 'eu.meshbroker.magichue.net'}, {'nationName': 'Espana', 'nationCode': 'ES', 'serverApi': 'eumeshcloud.magichue.net:8081/MeshClouds/', 'brokerApi': 'eu.meshbroker.magichue.net'}, {'nationName': 'France', 'nationCode': 'FR', 'serverApi': 'eumeshcloud.magichue.net:8081/MeshClouds/', 'brokerApi': 'eu.meshbroker.magichue.net'}, {'nationName': 'Germany', 'nationCode': 'DE', 'serverApi': 'eumeshcloud.magichue.net:8081/MeshClouds/', 'brokerApi': 'eu.meshbroker.magichue.net'}, {'nationName': 'Italy', 'nationCode': 'IT', 'serverApi': 'eumeshcloud.magichue.net:8081/MeshClouds/', 'brokerApi': 'eu.meshbroker.magichue.net'}, {'nationName': 'Japan', 'nationCode': 'JP', 'serverApi': 'dymeshcloud.magichue.net:8081/MeshClouds/', 'brokerApi': 'dy.meshbroker.magichue.net'}, {'nationName': 'Russia', 'nationCode': 'RU', 'serverApi': 'eumeshcloud.magichue.net:8081/MeshClouds/', 'brokerApi': 'eu.meshbroker.magichue.net'}, {'nationName': 'United States', 'nationCode': 'US', 'serverApi': 'usmeshcloud.magichue.net:8081/MeshClouds/', 'brokerApi': 'us.meshbroker.magichue.net'}]
-MAGICHUE_COUNTRY_SERVER = MAGICHUE_COUNTRY_SERVERS[10]['serverApi'] #Set US server by default
-MAGICHUE_CONNECTURL = "http://" + MAGICHUE_COUNTRY_SERVER
+DEFAULT_COUNTRY = 'US'
 MAGICHUE_NATION_DATA_ENDPOINT = "apixp/MeshData/loadNationDataNew/ZG?language=en"
 MAGICHUE_USER_LOGIN_ENDPOINT = "apixp/User001/LoginForUser/ZG"
 MAGICHUE_GET_MESH_ENDPOINT = 'apixp/MeshData/GetMyMeshPlaceItems/ZG?userId='
 MAGICHUE_GET_MESH_DEVICES_ENDPOINT = 'apixp/MeshData/GetMyMeshDeviceItems/ZG?placeUniID=&userId='
 
-_LOGGER = logging.getLogger(__name__)
 
-def get_country_server(country):
+def get_country_server(country: str | None) -> str:
+    """Return the cloud server for a country code, falling back to the US server."""
     for item in MAGICHUE_COUNTRY_SERVERS:
         if item['nationCode'] == country:
             return item['serverApi']
-    return MAGICHUE_COUNTRY_SERVERS[10]['serverApi'] #return US server by default
+    return MAGICHUE_COUNTRY_SERVERS[-1]['serverApi']  # United States
 
 
 class ZenggeConnect:
 
-    def __init__(self, username: str, password: str, country: str, installation_id: str = None):
-        global MAGICHUE_COUNTRY_SERVER,MAGICHUE_CONNECTURL
+    def __init__(self, username: str, password: str, country: str = DEFAULT_COUNTRY, installation_id: str = None):
         self._username = username
+        # Per-instance server URL (not a module global), so setups can't change each other's server.
+        self._base_url = "http://" + get_country_server(country)
         self._password = password
-        self._country = country
-
         self._md5password = hashlib.md5(password.encode()).hexdigest()
 
         self._user_id = None
@@ -48,12 +45,6 @@ class ZenggeConnect:
 
         if not self._installation_id:
             self._installation_id = str(uuid.uuid4())
-
-        if country and country != '':
-            MAGICHUE_COUNTRY_SERVER = get_country_server(country)
-            MAGICHUE_CONNECTURL = "http://" + MAGICHUE_COUNTRY_SERVER
-            _LOGGER.info("Zengge server set to: " + country + " - " + MAGICHUE_COUNTRY_SERVER)
-
 
         self.login()
         self.credentials()
@@ -86,23 +77,16 @@ class ZenggeConnect:
             'Accept-Encoding': 'gzip'
         }
 
-        response = requests.post(MAGICHUE_CONNECTURL + MAGICHUE_USER_LOGIN_ENDPOINT, headers=headers, json=payload)
-        _LOGGER.info("Zengge server response: " + repr(response.json()))
+        response = requests.post(self._base_url + MAGICHUE_USER_LOGIN_ENDPOINT, headers=headers, json=payload,
+                                 timeout=REQUEST_TIMEOUT)
+        body = self._json(response, 'Login')
+        if not body.get('ok', True):
+            raise Exception('Login failed - %s' % body.get('err_msg', 'unknown error'))
 
-        if response.status_code != 200:
-            _LOGGER.error('Web request failed - ', response.status_code)
-            raise Exception('Web request failed - ', response.status_code)
-
-        responseJSON = response.json()
-
-        if responseJSON['ok'] == False:
-            _LOGGER.error('Login failed - ' + responseJSON['err_msg'])
-            raise Exception('Login failed - ' + responseJSON['err_msg'])
-
-        resultJSON = responseJSON['result']
-        self._user_id = resultJSON['userId']
-        self._auth_token = resultJSON['auth_token']
-        self._device_secret = resultJSON['deviceSecret']
+        responseJSON = body['result']
+        self._user_id = responseJSON['userId']
+        self._auth_token = responseJSON['auth_token']
+        self._device_secret = responseJSON['deviceSecret']
 
     def credentials(self):
         if self._mesh is not None:
@@ -117,15 +101,29 @@ class ZenggeConnect:
                 'Accept-Encoding': 'gzip'
             }
 
-            response = requests.get(MAGICHUE_CONNECTURL + MAGICHUE_GET_MESH_ENDPOINT + urllib.parse.quote_plus(self._user_id), headers=headers)
-            if response.status_code != 200:
-                raise Exception('Loading data failed - %s' % response.json()['error'])
-            self._mesh = response.json()['result'][0]
+            response = requests.get(self._base_url + MAGICHUE_GET_MESH_ENDPOINT + urllib.parse.quote_plus(self._user_id),
+                                    headers=headers, timeout=REQUEST_TIMEOUT)
+            places = self._json(response, 'Loading mesh data')['result']
+            if not places:
+                raise Exception('No mesh (place) found in this Zengge account')
+            self._mesh = places[0]
             return self._mesh
         else:
-            raise Exception('No login session detected! - %s' % response.json()['error'])
+            raise Exception('No login session detected!')
 
-    async def devices(self):
+    @staticmethod
+    def _json(response: requests.Response, what: str) -> dict:
+        """Return the JSON body, raising a readable error on HTTP failures."""
+        try:
+            body = response.json()
+        except ValueError:
+            body = {}
+        if response.status_code != 200:
+            raise Exception('%s failed - HTTP %s %s' % (what, response.status_code, body.get('error') or body.get('err_msg') or ''))
+        return body
+
+    def devices(self):
+        """Fetch the device list of the mesh (blocking; run it in an executor)."""
         if self._auth_token is not None and self._user_id is not None:
             headers = {
                 'User-Agent': 'HaoDeng/1.5.7(ANDROID,10,en-US)',
@@ -140,14 +138,10 @@ class ZenggeConnect:
             MAGICHUE_GET_MESH_DEVICES_ENDPOINTNEW = MAGICHUE_GET_MESH_DEVICES_ENDPOINT.replace("placeUniID=","placeUniID=" + placeUniID)
             MAGICHUE_GET_MESH_DEVICES_ENDPOINTNEW = MAGICHUE_GET_MESH_DEVICES_ENDPOINTNEW.replace("userId=","userId="+urllib.parse.quote_plus(self._user_id))
 
-            #response = requests.get(MAGICHUE_CONNECTURL + MAGICHUE_GET_MESH_DEVICES_ENDPOINTNEW, headers=headers)
-            async with aiohttp.ClientSession() as session:
-                async with session.get(MAGICHUE_CONNECTURL + MAGICHUE_GET_MESH_DEVICES_ENDPOINTNEW, headers=headers) as response:
-                    if response.status != 200: #Previous code:   if response.status_code != 200:
-                        raise Exception('Device retrieval for mesh failed - %s' % response.json()['error'])
-                    else:
-                        responseJSON = (await response.json())['result'] #Previous Code:  responseJSON = response.json()['result'] #Previous Code:  
-                        self._mesh.update({'devices':responseJSON})
-                        return responseJSON
+            response = requests.get(self._base_url + MAGICHUE_GET_MESH_DEVICES_ENDPOINTNEW, headers=headers,
+                                    timeout=REQUEST_TIMEOUT)
+            responseJSON = self._json(response, 'Device retrieval for mesh')['result'] or []
+            self._mesh.update({'devices': responseJSON})
+            return responseJSON
         else:
-            raise Exception('No login session detected! - %s' % response.json()['error'])
+            raise Exception('No login session detected!')

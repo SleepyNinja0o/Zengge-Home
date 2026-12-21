@@ -12,17 +12,16 @@ from homeassistant import config_entries
 from homeassistant.const import (
     CONF_USERNAME,
     CONF_PASSWORD,
+    CONF_TYPE,
     CONF_COUNTRY,
 )
-
 from homeassistant.helpers.selector import (
     SelectSelector,
     SelectSelectorConfig,
     SelectSelectorMode,
 )
-
 from .const import DOMAIN, CONF_MESH_NAME, CONF_MESH_PASSWORD, CONF_MESH_KEY
-from .zengge_connect import ZenggeConnect
+from .zengge_connect import DEFAULT_COUNTRY, MAGICHUE_COUNTRY_SERVERS, ZenggeConnect
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -31,11 +30,16 @@ def create_zengge_connect_object(username, password, country) -> ZenggeConnect:
     return ZenggeConnect(username, password, country)
 
 
+#: Country dropdown, built from the cloud server table so the two can't drift apart.
+COUNTRY_OPTIONS = [
+    {"value": server['nationCode'], "label": server['nationName']} for server in MAGICHUE_COUNTRY_SERVERS
+]
+
+
 class ZenggeMeshFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a Zengge config flow."""
 
     VERSION = 1
-    CONNECTION_CLASS = config_entries.CONN_CLASS_LOCAL_POLL
 
     config: Optional[Mapping] = {}
 
@@ -45,7 +49,8 @@ class ZenggeMeshFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
         self._mesh_info: Optional[Mapping] = None
 
     async def async_step_user(self, user_input: Optional[Mapping] = None):
-        return await self.async_step_zengge_connect()
+        return await self.async_step_import_select()
+        #return await self.async_step_zengge_connect()
 
         # todo: fix manual connect
         _LOGGER.debug("async_step_user: user_input: %s", user_input)
@@ -127,13 +132,39 @@ class ZenggeMeshFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
             step_id="select_device",
             data_schema=data_schema,
         )
+    
+    async def async_step_import_select(self, user_input: Optional[Mapping] = None):
+        errors = {}
+        config_type: str = ""
+
+        if user_input is not None:
+            config_type = user_input.get(CONF_TYPE)
+
+        if config_type == "Zengge Cloud":
+            return await self.async_step_zengge_connect()
+        if config_type:
+            # todo: manual setup is not implemented yet
+            return self.async_abort(reason="finished_test")
+        
+        if user_input is None or config_type is None or errors:
+            return self.async_show_form(
+                step_id="import_select",
+                data_schema=vol.Schema({
+                    vol.Required(CONF_TYPE): SelectSelector(
+                        SelectSelectorConfig(
+                            mode=SelectSelectorMode.DROPDOWN, options=["Zengge Cloud","Manual"]
+                        )
+                    ),
+                }),
+                errors=errors,
+            )
 
     async def async_step_zengge_connect(self, user_input: Optional[Mapping] = None):
 
         errors = {}
         username: str = ''
         password: str = ''
-        country: str = ''
+        country: str = DEFAULT_COUNTRY
         typeStr: str = ''
         zengge_connect = None
 
@@ -141,60 +172,54 @@ class ZenggeMeshFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             username = user_input.get(CONF_USERNAME)
             password = user_input.get(CONF_PASSWORD)
-            _LOGGER.info('Before Country')
-            country = user_input.get(CONF_COUNTRY)
-            _LOGGER.info('Country: [%s]', country)
+            country = user_input.get(CONF_COUNTRY, DEFAULT_COUNTRY)
 
-        if username and password and country:
+        if username and password:
             try:
-                zengge_connect = await self.hass.async_add_executor_job(create_zengge_connect_object, username, password, country)
+                zengge_connect = await self.hass.async_add_executor_job(
+                    create_zengge_connect_object, username, password, country)
             except Exception as e:
                 _LOGGER.error('Can not login to Zengge cloud [%s]', e)
                 errors[CONF_PASSWORD] = 'cannot_connect'
 
-        if user_input is None or zengge_connect is None or errors:
+        cloud_devices = None
+        if zengge_connect is not None:
+            try:
+                # Blocking HTTP: run it in the executor, never on the event loop.
+                cloud_devices = await self.hass.async_add_executor_job(zengge_connect.devices)
+            except Exception as e:
+                _LOGGER.error('Can not load devices from Zengge cloud [%s]', e)
+                errors['base'] = 'cannot_connect'
+
+        if user_input is None or cloud_devices is None or errors:
             return self.async_show_form(
                 step_id="zengge_connect",
                 data_schema=vol.Schema({
                     vol.Required(CONF_USERNAME, default=username): str,
                     vol.Required(CONF_PASSWORD, default=password): str,
-                    vol.Required(CONF_COUNTRY): SelectSelector(
-                        SelectSelectorConfig(
-                            mode=SelectSelectorMode.DROPDOWN, options=['AU','AL','CN','GB','ES','FR','DE','IT','JP','RU','US']
-                        )
+                    vol.Required(CONF_COUNTRY, default=country): SelectSelector(
+                        SelectSelectorConfig(options=COUNTRY_OPTIONS, mode=SelectSelectorMode.DROPDOWN)
                     ),
                 }),
                 errors=errors,
             )
 
         devices = []
-        for device in await zengge_connect.devices():
+        for device in cloud_devices:
             _LOGGER.debug('Processing device - %s', device)
-            if 'wiringType' in device:
-                if device['wiringType'] == 0:
-                    _LOGGER.warning('Skipped device, wiringType of 0 - %s', device)
-                    continue
             if 'deviceType' not in device:
                 _LOGGER.warning('Skipped device, missing deviceType - %s', device)
                 continue
             if 'meshAddress' not in device or not device['meshAddress']:
                 _LOGGER.warning('Skipped device, missing meshAddress - %s', device)
                 continue
-            if 'macAddress' not in device:
+            if not device.get('macAddress'):
                 _LOGGER.warning('Skipped device, missing macAddress - %s', device)
                 continue
             if 'displayName' not in device:
                 _LOGGER.warning('Skipped device, missing displayName - %s', device)
                 continue
 
-            if 'modelName' not in device:
-                device['modelName'] = 'unknown'
-            if 'vendor' not in device:
-                device['vendor'] = 'unknown'
-            if 'firmwareRevision' not in device:
-                device['firmwareRevision'] = 'unknown'
-            if 'versionNum' not in device:
-                device['versionNum'] = None
             if device['deviceType'] == 65:
                 typeStr = 'light|color|temperature|dimming'
             else:
@@ -205,10 +230,11 @@ class ZenggeMeshFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
                 'mesh_id': int(device['meshAddress']),
                 'name': device['displayName'],
                 'mac': device['macAddress'],
-                'model': device['modelName'],
-                'manufacturer': device['vendor'],
-                'firmware': device['firmwareRevision'],
-                'hardware': device['versionNum'],
+                # Missing fields stay None so Home Assistant shows nothing instead of "unknown".
+                'model': device.get('modelName'),
+                'manufacturer': device.get('vendor'),
+                'firmware': device.get('firmwareRevision'),
+                'hardware': device.get('versionNum'),
                 'type': typeStr
             })
 
@@ -216,6 +242,10 @@ class ZenggeMeshFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
             return self.async_abort(reason="no_devices_found")
 
         credentials = zengge_connect.credentials()
+
+        # One entry per mesh: adding the same account twice would fight over the lights.
+        await self.async_set_unique_id(credentials['meshKey'])
+        self._abort_if_unique_id_configured()
 
         data = {
             CONF_MESH_NAME: credentials['meshKey'],

@@ -1,26 +1,22 @@
-"""Platform for light integration."""
+"""Diagnostic sensors for the Zengge mesh connection."""
 from __future__ import annotations
 
 import logging
 
-from .zengge_mesh import ZenggeMesh
-from typing import Any
-
-from homeassistant.helpers.entity import DeviceInfo
-from homeassistant.helpers.typing import StateType
-
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.update_coordinator import (
-    CoordinatorEntity,
-)
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
     SensorEntityDescription,
 )
-from homeassistant.helpers.entity import EntityCategory
+from homeassistant.const import EntityCategory
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.typing import StateType
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
+
 from .const import DOMAIN
+from .zengge_mesh import ZenggeMesh
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -49,38 +45,29 @@ SENSOR_TYPES: tuple[SensorEntityDescription, ...] = (
     ),
 )
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities):
-    mesh = hass.data[DOMAIN][entry.entry_id]
 
-    entities = [ZenggeMeshSensor(mesh, description) for description in SENSOR_TYPES]
-
-    async_add_entities(entities)
+async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddEntitiesCallback):
+    mesh: ZenggeMesh = entry.runtime_data
+    async_add_entities(ZenggeMeshSensor(mesh, description) for description in SENSOR_TYPES)
 
 
-class ZenggeMeshSensor(CoordinatorEntity, SensorEntity):
-    """Representation of an Awesome Light."""
+class ZenggeMeshSensor(CoordinatorEntity[ZenggeMesh], SensorEntity):
+    """Diagnostic information about the mesh connection."""
 
     def __init__(self, coordinator: ZenggeMesh, description: SensorEntityDescription):
-
-        """Initialize an Zengge MESH plug."""
         super().__init__(coordinator)
         self.entity_description = description
         self._mesh = coordinator
 
         self._attr_unique_id = self._mesh.identifier + self.entity_description.key
+        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, self._mesh.identifier)})
 
     @property
-    def device_info(self) -> DeviceInfo:
-        """Get device info."""
-        return DeviceInfo(
-            identifiers={(DOMAIN, self._mesh.identifier)},
-            name='Zengge Mesh',
-            manufacturer='Zengge',
-            model='Bluetooth Mesh',
-        )
+    def available(self) -> bool:
+        # These sensors describe the connection itself, so they stay available
+        # (showing "no device") while the mesh can't be reached.
+        return True
 
     @property
     def native_value(self) -> StateType:
-        if self._mesh.state and self.entity_description.key in self._mesh.state:
-            return self._mesh.state[self.entity_description.key]
-        return None
+        return self._mesh.state.get(self.entity_description.key)

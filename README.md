@@ -1,33 +1,43 @@
 # Zengge Mesh Component for Home Assistant
-![alt text](https://github.com/SleepyNinja0o/home-assistant-zengge/blob/main/images/icon.png)<br/>
+![alt text](https://github.com/SleepyNinja0o/Zengge-Home/blob/main/images/icon.png)<br/>
 <br/>
 Control your Zengge bluetooth mesh lights from Home Assistant!
 
-```diff
-- I have abandoned this project a while ago due to moving away from Zengge lights.
-- Please feel free to fork/copy my work and improve upon it.
+## Requirements
+
+- Home Assistant **2026.8** or newer (**2026.11** or newer to install through Marketplace)
+- A Bluetooth adapter set up in Home Assistant (the built-in **Bluetooth** integration)
+- At least one Zengge light in Bluetooth range of that adapter
+- Your **Hao Deng** app account (used once, to import your lights)
+
+## Install with Marketplace (recommended)
+
+1. In Home Assistant go to **Settings** → **Marketplace**
+1. Add this repository as a custom repository:
+   1. Click the **⋮** menu (top right) and choose **Custom repositories**
+   1. Repository: `https://github.com/SleepyNinja0o/Zengge-Home`
+   1. Type: **Integration**
+   1. Click **Add**
+1. Search Marketplace for **Zengge Mesh**, open it and click **Download**
+1. Restart Home Assistant
+1. Continue with [Setup](#setup) below
+
+## Install manually
+
+1. In your Home Assistant config folder (the one containing `configuration.yaml`), create a `custom_components` folder if it doesn't exist yet.
+1. Copy the `custom_components/zenggemesh` folder from this repository into it, so you end up with `custom_components/zenggemesh/manifest.json`.
+1. Restart Home Assistant
+1. Continue with [Setup](#setup) below
+
+With SSH access (for example the **Advanced SSH & Web Terminal** add-on), you can copy the folder from your computer in one step, run from the root of this repository:
+
+```
+scp -r custom_components/zenggemesh root@homeassistant.local:/config/custom_components/
 ```
 
-## Install with HACS (recommended)
+Replace `homeassistant.local` with your Home Assistant's address if needed. Run the same command again to update, then restart Home Assistant.
 
-Do you have [HACS](https://hacs.xyz/) installed?
-1. Add **Zengge Mesh** as custom repository.
-   1. Go to: `HACS` -> `Integrations` -> Click menu in right top -> Custom repositories
-   1. A modal opens
-   1. Fill https://github.com/SleepyNinja0o/home-assistant-zengge in the input in the footer of the modal
-   1. Select `integration` in category select box
-   1. Click **Add**
-1. Search integrations for **Zengge Mesh**
-1. Click `Install`
-1. Restart Home Assistant
-1. Setup Zengge Mesh integration using Setup instructions below
-
-### Install manually
-
-1. Install this platform by creating a `custom_components` folder in the same folder as your configuration.yaml, if it doesn't already exist.
-2. Create another folder `zenggemesh` in the `custom_components` folder. Copy all files from `custom_components/zenggemesh` into the `zenggemesh` folder.
-
-### Setup
+## Setup
 1. In Home Assistant click on `Settings`
 1. Click on `Devices & services`
 1. Click on `+ Add integration`
