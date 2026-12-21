@@ -2,82 +2,70 @@
 from __future__ import annotations
 
 import logging
-import math
+from typing import Any
 
-from .zengge_mesh import ZenggeMesh
-from typing import Any, Dict, Optional
-
-import homeassistant.util.color as color_util
-from homeassistant.helpers.typing import StateType
-from homeassistant.helpers.entity import DeviceInfo, Entity
-
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
-    ATTR_COLOR_TEMP,
+    ATTR_COLOR_TEMP_KELVIN,
     ATTR_RGB_COLOR,
+    ColorMode,
     LightEntity,
-    ColorMode
 )
-from homeassistant.helpers.update_coordinator import (
-    CoordinatorEntity,
-)
-from homeassistant.const import (
-    CONF_NAME,
-    CONF_DEVICES,
-    CONF_MAC,
+from homeassistant.const import CONF_DEVICES, CONF_MAC, CONF_NAME
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-    STATE_ON,
-    STATE_OFF,
-    STATE_UNAVAILABLE,
-)
-from .const import DOMAIN, CONF_MESH_ID, CONF_MANUFACTURER, CONF_MODEL, CONF_FIRMWARE
+from .const import CONF_FIRMWARE, CONF_MANUFACTURER, CONF_MESH_ID, CONF_MODEL, DOMAIN
+from .zengge_mesh import ZenggeMesh
 
 _LOGGER = logging.getLogger(__name__)
 
+#: Color temperature range of the lights. The device CCT scale is 0-100, mapped
+#: as in the original mired code: 0 = coldest (MAX_KELVIN), 100 = warmest (MIN_KELVIN).
+MIN_KELVIN = 2700
+MAX_KELVIN = 6500
+#: Device brightness range (percent).
+DEVICE_MIN_BRIGHTNESS = 1
+DEVICE_MAX_BRIGHTNESS = 100
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities):
-    _LOGGER.debug('entry %s', entry.data[CONF_DEVICES])
 
-    mesh = hass.data[DOMAIN][entry.entry_id]
+async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddEntitiesCallback):
+    mesh: ZenggeMesh = entry.runtime_data
     lights = []
     for device in entry.data[CONF_DEVICES]:
+        type_string = device.get('type') or ''
         # Skip non lights
-        if 'light' not in device['type']:
+        if 'light' not in type_string:
             continue
-        if CONF_MANUFACTURER not in device:
-            device[CONF_MANUFACTURER] = None
-        if CONF_MODEL not in device:
-            device[CONF_MODEL] = None
-        if CONF_FIRMWARE not in device:
-            device[CONF_FIRMWARE] = None
 
-        type_string = ''
-        supported_color_modes = set()
+        has_color = 'color' in type_string
+        has_temperature = 'temperature' in type_string
+        if has_color or has_temperature:
+            # BRIGHTNESS/ONOFF may not be combined with other modes; RGB and
+            # COLOR_TEMP already include brightness.
+            supported_color_modes = {mode for mode, present in (
+                (ColorMode.RGB, has_color), (ColorMode.COLOR_TEMP, has_temperature)) if present}
+        elif 'dimming' in type_string:
+            supported_color_modes = {ColorMode.BRIGHTNESS}
+        else:
+            supported_color_modes = {ColorMode.ONOFF}
 
-        if 'type' in device:
-            type_string = device['type']
-
-        if 'color' in type_string:
-            supported_color_modes.add(ColorMode.RGB)
-
-        if 'temperature' in type_string:
-            supported_color_modes.add(ColorMode.COLOR_TEMP)
-
-        if 'dimming' in type_string:
-            supported_color_modes.add(ColorMode.BRIGHTNESS)
-
-        if len(supported_color_modes) == 0:
-            supported_color_modes.add(ColorMode.ONOFF)
-
-        light = ZenggeLight(mesh, device[CONF_MAC], device[CONF_MESH_ID], device[CONF_NAME], supported_color_modes,
-                          device[CONF_MANUFACTURER], device[CONF_MODEL], device[CONF_FIRMWARE])
-        _LOGGER.info('Setup light [%d] %s', device[CONF_MESH_ID], device[CONF_NAME])
-
-        lights.append(light)
+        lights.append(ZenggeLight(
+            mesh,
+            device.get(CONF_MAC),
+            int(device[CONF_MESH_ID]),
+            device[CONF_NAME],
+            supported_color_modes,
+            device.get(CONF_MANUFACTURER),
+            device.get(CONF_MODEL),
+            device.get(CONF_FIRMWARE),
+        ))
+        _LOGGER.debug('Setup light [%s] %s', device[CONF_MESH_ID], device[CONF_NAME])
 
     async_add_entities(lights)
+
 
 def convert_value_to_available_range(value, min_from, max_from, min_to, max_to) -> int:
     normalized = (value - min_from) / (max_from - min_from)
@@ -88,62 +76,33 @@ def convert_value_to_available_range(value, min_from, max_from, min_to, max_to) 
     return max(new_value, min_to)
 
 
-def normal_round(n):
-    if n - math.floor(n) < 0.5:
-        return math.floor(n)
-    return math.ceil(n)
+def kelvin_to_device(kelvin: int) -> int:
+    """HA Kelvin -> device CCT scale 0-100 (0 = coldest, 100 = warmest)."""
+    return convert_value_to_available_range(kelvin, MAX_KELVIN, MIN_KELVIN, 0, 100)
 
 
-def clamp(value, min_value, max_value):
-    return max(min_value, min(max_value, value))
+def device_to_kelvin(value: int) -> int:
+    """Device CCT scale 0-100 -> HA Kelvin."""
+    return convert_value_to_available_range(value, 100, 0, MIN_KELVIN, MAX_KELVIN)
 
 
-def saturate(value):
-    return clamp(value, 0.0, 1.0)
+def brightness_to_device(brightness: int) -> int:
+    return convert_value_to_available_range(brightness, 0, 255, DEVICE_MIN_BRIGHTNESS, DEVICE_MAX_BRIGHTNESS)
 
 
-def hue_to_rgb(h):
-    r = abs(h * 6.0 - 3.0) - 1.0
-    g = 2.0 - abs(h * 6.0 - 2.0)
-    b = 2.0 - abs(h * 6.0 - 4.0)
-    return saturate(r), saturate(g), saturate(b)
+def device_to_brightness(value: int) -> int:
+    return convert_value_to_available_range(value, 0, DEVICE_MAX_BRIGHTNESS, 0, 255)
 
 
-def hsl_to_rgb(h, s=1, l=.5):
-    h = (h/360)
-    r, g, b = hue_to_rgb(h)
-    c = (1.0 - abs(2.0 * l - 1.0)) * s
-    r = round((r - 0.5) * c + l,4) * 255
-    g = round((g - 0.5) * c + l,4) * 255
-    b = round((b - 0.5) * c + l,4) * 255
-    if (r >= 250):
-        r = 255
-    if (g >= 250):
-        g = 255
-    if (b >= 250):
-        b = 255
-    return round(r), round(g), round(b)
+class ZenggeLight(CoordinatorEntity[ZenggeMesh], LightEntity):
+    """A Zengge mesh light."""
 
+    _attr_min_color_temp_kelvin = MIN_KELVIN
+    _attr_max_color_temp_kelvin = MAX_KELVIN
 
-def h360_to_h255(h360):
-    if h360 <= 180:
-        return normal_round((h360*254)/360)
-    else:
-        return normal_round((h360*255)/360)
-
-
-def h255_to_h360(h255):
-    if h255 <= 128:
-        return normal_round((h255*360)/254)
-    else:
-        return normal_round((h255*360)/255)
-
-
-class ZenggeLight(CoordinatorEntity, LightEntity):
-    """Representation of an Awesome Light."""
-
-    def __init__(self, coordinator: ZenggeMesh, mac: str, mesh_id: int, name: str, supported_color_modes: set[str] | None,
-                 manufacturer: str, model: str, firmware: str):
+    def __init__(self, coordinator: ZenggeMesh, mac: str | None, mesh_id: int, name: str,
+                 supported_color_modes: set[ColorMode], manufacturer: str | None, model: str | None,
+                 firmware: str | None):
         """Initialize an Zengge MESH Light."""
         super().__init__(coordinator)
         self._mesh = coordinator
@@ -153,175 +112,109 @@ class ZenggeLight(CoordinatorEntity, LightEntity):
         self._attr_name = name
         self._attr_unique_id = "zenggemesh-%s" % self._mesh_id
         self._attr_supported_color_modes = supported_color_modes
+        # A light that is on must always report a supported color mode.
+        self._attr_color_mode = (
+            ColorMode.COLOR_TEMP if ColorMode.COLOR_TEMP in supported_color_modes
+            else next(iter(supported_color_modes))
+        )
+        if model and 'Spot' in model:
+            self._attr_icon = 'mdi:wall-sconce-flat'
 
-        self._manufacturer = manufacturer
-        self._model = model
-        self._firmware = firmware
-
-        self._mesh.register_device(mesh_id, mac, name, self.status_callback)
-
-        self._state = None
-        self._color_mode = False
-        self._red = None
-        self._green = None
-        self._blue = None
-        self._white_temperature = None
-        self._white_brightness = None
-        self._color_brightness = None
-
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Get device info."""
-        return DeviceInfo(
-            identifiers={(DOMAIN, self.unique_id)},
-            name=self.name,
-            manufacturer=self._manufacturer,
-            model=self._model.replace('_', ' '),
-            sw_version=self._firmware,
-            via_device=(DOMAIN, self._mesh.identifier),
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, self._attr_unique_id)},
+            name=name,
+            manufacturer=manufacturer,
+            model=model.replace('_', ' ') if model else None,
+            sw_version=firmware,
+            via_device_id=coordinator.hub_device_id,
         )
 
-    @property
-    def icon(self) -> Optional[str]:
-        if 'Spot' in self._model:
-            return 'mdi:wall-sconce-flat'
-        return None
+        #: None = no status received yet / light offline -> unavailable
+        self._state: bool | None = None
+        #: Last known device brightness, 1-100; used for color temperature commands.
+        self._device_brightness = DEVICE_MAX_BRIGHTNESS
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(self._mesh.register_device_callback(self._mesh_id, self.status_callback))
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """No action here, state comes in through status_callback."""
 
     @property
     def available(self) -> bool:
         """Return True if entity is available."""
-        if self._state is None:
-            return False
-        return True
+        return self._state is not None
 
     @property
-    def state(self) -> StateType:
-        """Return the state of the entity."""
-        if self._state is None:
-            return STATE_UNAVAILABLE
-
-        return STATE_ON if self.is_on else STATE_OFF
-
-    @property
-    def rgb_color(self):
-        """Return color when in color mode"""
-        return (
-            self._red,
-            self._green,
-            self._blue
-        )
-
-    @property
-    def color_temp(self):
-        """Return the color temperature in mired."""
-        if self._white_temperature is None:
-            return None
-        return convert_value_to_available_range(self._white_temperature, 0, 0x64, self.min_mireds, self.max_mireds)
-
-    @property
-    def brightness(self):
-        """Return the brightness of the light."""
-        if self.color_mode != ColorMode.RGB:
-            if self._white_brightness is None:
-                return None
-            return self._white_brightness
-
-        if self._color_brightness is None:
-            return None
-
-        return self._color_brightness
-
-    @property
-    def min_mireds(self):
-        # 6500 Kelvin
-        return 153
-
-    @property
-    def max_mireds(self):
-        # 2700 Kelvin
-        return 370
-
-    @property
-    def is_on(self):
+    def is_on(self) -> bool | None:
         """Return true if light is on."""
-        return bool(self._state)
+        return self._state
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Instruct the light to turn on."""
-        status = {}
-
-        _LOGGER.info('[%s] Turn on %s', self.unique_id, kwargs)
-
-        if ATTR_RGB_COLOR in kwargs:
-            rgb = kwargs[ATTR_RGB_COLOR]
-            await self._mesh.async_set_color(self._mesh_id, rgb[0], rgb[1], rgb[2])
-            status['red'] = rgb[0]
-            status['green'] = rgb[1]
-            status['blue'] = rgb[2]
-            status['state'] = True
+        _LOGGER.debug('[%s] Turn on %s', self.unique_id, kwargs)
+        status: dict[str, Any] = {'state': True}
 
         if ATTR_BRIGHTNESS in kwargs:
-            status['state'] = True
-            if self.color_mode != ColorMode.RGB:
-                device_brightness = convert_value_to_available_range(kwargs[ATTR_BRIGHTNESS], 0, 255, int(1), int(0x64))
-                await self._mesh.async_set_white_brightness(self._mesh_id, device_brightness)
-                status['white_brightness'] = device_brightness
-            else:
-                device_brightness = convert_value_to_available_range(kwargs[ATTR_BRIGHTNESS], 0, 255, int(0x1), int(0x64))
-                await self._mesh.async_set_color_brightness(self._mesh_id, device_brightness)
-                status['color_brightness'] = device_brightness
+            self._device_brightness = brightness_to_device(kwargs[ATTR_BRIGHTNESS])
+            status['brightness'] = self._device_brightness
+            # Show what was asked for, not the value rounded through the 1-100 device scale.
+            status['ha_brightness'] = kwargs[ATTR_BRIGHTNESS]
 
-        if ATTR_COLOR_TEMP in kwargs:
-            device_white_temp = convert_value_to_available_range(kwargs[ATTR_COLOR_TEMP], self.min_mireds, self.max_mireds, 0, 0x64)
-            await self._mesh.async_set_white_temperature(self._mesh_id, device_white_temp)
-            status['state'] = True
-            status['white_temperature'] = device_white_temp
+        if ATTR_RGB_COLOR in kwargs:
+            red, green, blue = kwargs[ATTR_RGB_COLOR]
+            await self._mesh.async_set_color(self._mesh_id, red, green, blue)
+            status.update(color_mode='rgb', red=red, green=green, blue=blue)
+            if ATTR_BRIGHTNESS in kwargs:
+                await self._mesh.async_set_brightness(self._mesh_id, self._device_brightness)
 
-        if 'state' not in status:
+        elif ATTR_COLOR_TEMP_KELVIN in kwargs:
+            device_temp = kelvin_to_device(kwargs[ATTR_COLOR_TEMP_KELVIN])
+            # The CCT command carries the brightness, so no separate brightness command.
+            await self._mesh.async_set_white_temperature(self._mesh_id, device_temp, self._device_brightness)
+            status.update(color_mode='white', white_temperature=device_temp)
+
+        elif ATTR_BRIGHTNESS in kwargs:
+            await self._mesh.async_set_brightness(self._mesh_id, self._device_brightness)
+
+        else:
             await self._mesh.async_on(self._mesh_id)
-            status['state'] = True
 
         self.status_callback(status)
 
-    async def async_turn_off(self, **kwargs):
+    async def async_turn_off(self, **kwargs: Any) -> None:
         """Instruct the light to turn off."""
-        _LOGGER.info("[%s] turn off", self.unique_id)
+        _LOGGER.debug('[%s] Turn off', self.unique_id)
         await self._mesh.async_off(self._mesh_id)
         self.status_callback({'state': False})
 
     @callback
-    def status_callback(self, status) -> None:
-
+    def status_callback(self, status: dict) -> None:
+        """Apply a (partial) status from the mesh or from a command we sent."""
         if 'state' in status:
             self._state = status['state']
-        if 'white_brightness' in status:
-            self._white_brightness = convert_value_to_available_range(status['white_brightness'], 0, 100, 0, 255)
-        if 'white_temperature' in status:
-            self._white_temperature = convert_value_to_available_range(status['white_temperature'], 0, 0x64, self.min_mireds, self.max_mireds)
-        if 'color_brightness' in status:
-            self._color_brightness = convert_value_to_available_range(status['color_brightness'], 0, 100, 0, 255)
-        if 'red' in status:
-            self._red = status['red']
-        if 'green' in status:
-            self._green = status['green']
-        if 'blue' in status:
-            self._blue = status['blue']
 
-        if 'color_mode' in status:
-            supported_color_modes = self.supported_color_modes
-            color_mode = ColorMode.ONOFF
-            if status['color_mode']:
-                color_mode = ColorMode.RGB
-            elif ColorMode.COLOR_TEMP in supported_color_modes:
-                color_mode = self._attr_color_mode = ColorMode.COLOR_TEMP
-            elif ColorMode.BRIGHTNESS in supported_color_modes:
-                color_mode = self._attr_color_mode = ColorMode.BRIGHTNESS
-            self._attr_color_mode = color_mode
+        if status.get('brightness'):  # 0 means off; keep the last brightness
+            self._device_brightness = status['brightness']
+            self._attr_brightness = status.get('ha_brightness', device_to_brightness(status['brightness']))
 
-        _LOGGER.info('[%s][%s] mode[%s] Status callback: %s', self.unique_id, self.name, self._attr_color_mode, status)
+        color_mode = status.get('color_mode')
+        if color_mode == 'rgb' and ColorMode.RGB in self.supported_color_modes:
+            self._attr_color_mode = ColorMode.RGB
+        elif color_mode == 'white':
+            if ColorMode.COLOR_TEMP in self.supported_color_modes:
+                self._attr_color_mode = ColorMode.COLOR_TEMP
+            elif ColorMode.BRIGHTNESS in self.supported_color_modes:
+                self._attr_color_mode = ColorMode.BRIGHTNESS
 
-        self.async_write_ha_state()
+        if all(key in status for key in ('red', 'green', 'blue')):
+            self._attr_rgb_color = (status['red'], status['green'], status['blue'])
+        if status.get('white_temperature') is not None:
+            self._attr_color_temp_kelvin = device_to_kelvin(status['white_temperature'])
 
-    @callback
-    def _handle_coordinator_update(self) -> None:
-        """No action here, update is handled by status_callback"""
+        _LOGGER.debug('[%s][%s] mode[%s] Status callback: %s', self.unique_id, self.name, self._attr_color_mode, status)
+
+        if self.hass is not None and self.entity_id is not None:
+            self.async_write_ha_state()

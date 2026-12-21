@@ -33,7 +33,6 @@ class ZenggeMeshFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a Zengge config flow."""
 
     VERSION = 1
-    CONNECTION_CLASS = config_entries.CONN_CLASS_LOCAL_POLL
 
     config: Optional[Mapping] = {}
 
@@ -134,8 +133,10 @@ class ZenggeMeshFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             config_type = user_input.get(CONF_TYPE)
 
+        if config_type == "Zengge Cloud":
+            return await self.async_step_zengge_connect()
         if config_type:
-            print(config_type)
+            # todo: manual setup is not implemented yet
             return self.async_abort(reason="finished_test")
         
         if user_input is None or config_type is None or errors:
@@ -171,7 +172,16 @@ class ZenggeMeshFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
                 _LOGGER.error('Can not login to Zengge cloud [%s]', e)
                 errors[CONF_PASSWORD] = 'cannot_connect'
 
-        if user_input is None or zengge_connect is None or errors:
+        cloud_devices = None
+        if zengge_connect is not None:
+            try:
+                # Blocking HTTP: run it in the executor, never on the event loop.
+                cloud_devices = await self.hass.async_add_executor_job(zengge_connect.devices)
+            except Exception as e:
+                _LOGGER.error('Can not load devices from Zengge cloud [%s]', e)
+                errors['base'] = 'cannot_connect'
+
+        if user_input is None or cloud_devices is None or errors:
             return self.async_show_form(
                 step_id="zengge_connect",
                 data_schema=vol.Schema({
@@ -182,7 +192,7 @@ class ZenggeMeshFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
             )
 
         devices = []
-        for device in await zengge_connect.devices():
+        for device in cloud_devices:
             _LOGGER.debug('Processing device - %s', device)
             if 'deviceType' not in device:
                 _LOGGER.warning('Skipped device, missing deviceType - %s', device)
@@ -190,7 +200,7 @@ class ZenggeMeshFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
             if 'meshAddress' not in device or not device['meshAddress']:
                 _LOGGER.warning('Skipped device, missing meshAddress - %s', device)
                 continue
-            if 'macAddress' not in device:
+            if not device.get('macAddress'):
                 _LOGGER.warning('Skipped device, missing macAddress - %s', device)
                 continue
             if 'displayName' not in device:
@@ -226,6 +236,10 @@ class ZenggeMeshFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
             return self.async_abort(reason="no_devices_found")
 
         credentials = zengge_connect.credentials()
+
+        # One entry per mesh: adding the same account twice would fight over the lights.
+        await self.async_set_unique_id(credentials['meshKey'])
+        self._abort_if_unique_id_configured()
 
         data = {
             CONF_MESH_NAME: credentials['meshKey'],

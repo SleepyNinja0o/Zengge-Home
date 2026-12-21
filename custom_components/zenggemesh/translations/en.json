@@ -2,8 +2,15 @@
   "title": "Zengge Mesh lights",
   "config": {
     "step": {
+      "import_select": {
+        "title": "Select import method",
+        "description": "Select an input method to import devices into HA",
+        "data": {
+          "type": "Import Type"
+        }
+      },
       "confirm": {
-        "description": "[%key:common::config_flow::description::confirm_setup%]"
+        "description": "Do you want to start setup?"
       },
       "mesh_info": {
         "title": "Zengge Mesh credentials",
@@ -18,13 +25,13 @@
         "title": "Add mac address",
         "description": "Scan failed, place check documentation about scanning locally and fill here the device address",
         "data": {
-          "mac": "Mac address of Zengge light",
+          "mac": "MAC address of Zengge light",
           "name": "Device name"
         }
       },
       "zengge_connect": {
-        "title": "Connect to Zengge Connect",
-        "description": "Provide the credentials you use in the Zengge Smart Control app",
+        "title": "Connect to Hao Deng Cloud",
+        "description": "Provide the credentials you use in the Hao Deng app",
         "data": {
           "username": "Username (email)",
           "password": "Password"
@@ -34,7 +41,7 @@
         "title": "Select mac address",
         "description": "",
         "data": {
-          "mac": "Mac address of Zengge light",
+          "mac": "MAC address of Zengge light",
           "name": "Device name"
         }
       }
@@ -45,9 +52,11 @@
       "cannot_connect": "Can not connect/login (check logs)"
     },
     "abort": {
-      "single_instance_allowed": "[%key:common::config_flow::abort::single_instance_allowed%]",
-      "no_devices_found": "[%key:common::config_flow::abort::no_devices_found%]",
-      "device_not_found": "Could not connect to device"
+      "single_instance_allowed": "Already configured. Only a single configuration possible.",
+      "no_devices_found": "No devices found on the network",
+      "device_not_found": "Could not connect to device",
+      "finished_test": "Test finished!",
+      "already_configured": "This Zengge mesh is already configured"
     }
   }
 }

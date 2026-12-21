@@ -1,44 +1,75 @@
 """Zengge Mesh handler"""
-import logging
+from __future__ import annotations
+
 import asyncio
-import async_timeout
-import homeassistant.util.dt as dt_util
+import logging
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
-from homeassistant.core import HomeAssistant, callback, CALLBACK_TYPE
-from homeassistant.const import EVENT_HOMEASSISTANT_STARTED, EVENT_HOMEASSISTANT_STOP
+
+import homeassistant.util.dt as dt_util
 from homeassistant.components import bluetooth
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-# import zenggemeshlight from .zenggemeshlight
-from .zenggemeshlight import ZenggeMeshLight
+try:  # Home Assistant 2026.10+: logged at info level, as lights out of range are not an error
+    from homeassistant.helpers.update_coordinator import UpdateFailedUnreachable
+except ImportError:
+    UpdateFailedUnreachable = UpdateFailed
+
 from .const import DOMAIN
+from .zenggemeshlight import LINK_ERRORS, ZenggeMeshLight
 
 _LOGGER = logging.getLogger(__name__)
 
+UPDATE_INTERVAL = timedelta(seconds=30)
+#: Max time for connecting (incl. bleak-retry-connector retries) to one light.
+CONNECT_TIMEOUT = 60
+#: Max time for a status request, including waiting for a running command.
+STATUS_TIMEOUT = 20
+#: Time the mesh gets to send status notifications after a status request.
+STATUS_SETTLE_TIME = 2
+#: A light that sent no status for this long is marked unavailable.
+OFFLINE_AFTER = timedelta(seconds=90)
+
 
 class ZenggeMesh(DataUpdateCoordinator):
+    """Keeps one Bluetooth connection into the mesh and talks to all lights through it.
 
-    def __init__(self, hass: HomeAssistant, mesh_name: str, mesh_password: str, mesh_long_term_key: str):
+    There is a single place that (re)connects: ``_async_connect_device``, guarded by
+    ``_connect_lock``. It is used by the periodic update, by commands when the link is
+    down, and (via a refresh request) right after the link drops.
+    """
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry, mesh_name: str, mesh_password: str,
+                 mesh_long_term_key: str, devices: list[dict]):
         """
         Args :
             hass: HomeAssistance core
+            entry: The config entry this mesh belongs to
             mesh_name: The mesh name as a string
             mesh_password: The mesh password as a string
             mesh_long_term_key: The new long term key as a string
+            devices: The device list stored in the config entry
         """
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=entry,
             name=DOMAIN,
-            update_interval=timedelta(seconds=30),
+            update_interval=UPDATE_INTERVAL,
         )
 
         self._mesh_name = mesh_name
         self._mesh_password = mesh_password
         self._mesh_long_term_key = mesh_long_term_key
 
-        self._connected_bluetooth_device: ZenggeMeshLight = None
-        self._scanning_devices = False
+        self._connected_bluetooth_device: ZenggeMeshLight | None = None
+        self._connect_lock = asyncio.Lock()
+        self._shutdown = False
+        #: Device registry id of the mesh "hub" device, set by async_setup_entry.
+        self.hub_device_id: str | None = None
 
         self._state = {
             'last_rssi_check': None,
@@ -46,32 +77,16 @@ class ZenggeMesh(DataUpdateCoordinator):
             'connected_device': None,
         }
 
-        self._devices = {}
-
-        #self._queue = queue.Queue()
-        self._shutdown = False
-        #self._command_tread = threading.Thread(target=self._process_command_queue,
-        #                                       name="ZenggeMeshCommands-" + self._mesh_name)
-        #self._command_tread.daemon = True
-        #self._command_tread.start()
-
-        async def startup(event):
-            _LOGGER.debug('startup')
-            await self._async_get_devices_rssi()
-            #asyncio.run_coroutine_threadsafe(
-            #    self.async_refresh(), hass.loop
-            #).result()
-
-        async def shutdown(event):
-            _LOGGER.info('[%s] Shutdown mesh!!', self.mesh_name)
-            self._shutdown = True
-            await self._disconnect_current_device()
-            #asyncio.run_coroutine_threadsafe(
-            #    self.async_shutdown(), hass.loop
-            #).result()
-
-        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, startup)
-        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, shutdown)
+        self._devices: dict[int, dict] = {}
+        for device in devices:
+            mesh_id = int(device['mesh_id'])
+            self._devices[mesh_id] = {
+                'mac': device['mac'].upper() if device.get('mac') else None,
+                'name': device.get('name', str(mesh_id)),
+                'callback': None,
+                'last_update': None,
+                'rssi': None,
+            }
 
     @property
     def mesh_name(self) -> str:
@@ -85,329 +100,222 @@ class ZenggeMesh(DataUpdateCoordinator):
     def state(self):
         return self._state
 
-    def register_device(self, mesh_id: int, mac: str, name: str, callback_func: CALLBACK_TYPE):
-        self._devices[mesh_id] = {
-            'mac': mac,
-            'name': name,
-            'callback': callback_func,
-            'last_update': None,
-            'update_count': 0,
-            'status_request_count': 0,
-            'rssi': -999999
-        }
+    @callback
+    def register_device_callback(self, mesh_id: int, callback_func: Callable[[dict], None]) -> CALLBACK_TYPE:
+        """Route status updates for ``mesh_id`` to ``callback_func``; returns an unregister function."""
+        self._devices[mesh_id]['callback'] = callback_func
 
-        _LOGGER.info('[%s] Registered [%s] %d', self.mesh_name, mac, mesh_id)
+        @callback
+        def _unregister() -> None:
+            if self._devices[mesh_id]['callback'] is callback_func:
+                self._devices[mesh_id]['callback'] = None
+
+        return _unregister
 
     def is_connected(self) -> bool:
-        return self._connected_bluetooth_device and self._connected_bluetooth_device.is_connected
+        return self._connected_bluetooth_device is not None and self._connected_bluetooth_device.is_connected
 
-    def is_reconnecting(self) -> bool:
-        return self._connected_bluetooth_device and self._connected_bluetooth_device.reconnecting
+    # ------------------------------------------------------------------ polling
 
     async def _async_update_data(self):
-        _LOGGER.info('zenggemesh async update data...')
-        await self._async_connect_device()
-        if not self.is_connected():
-            return False
-        _LOGGER.info('zenggemesh async update data 2...')
-        #if not self._command_tread.is_alive():
-        #    raise UpdateFailed("Command tread died!")
+        if self._shutdown:
+            raise UpdateFailed('Mesh is shutting down')
 
-        # Reconnect bluetooth every 2 ours to prevent connection freeze
-        if self._state['last_connection'] is not None \
-                and self._state['last_connection'] < dt_util.now() - timedelta(hours=2):
-            _LOGGER.info('async_update: Force disconnect to prevent connection freeze')
-            async with async_timeout.timeout(10):
-                await self._disconnect_current_device()
-        _LOGGER.info('zenggemesh async update data 3...')
-        if self._state['last_rssi_check'] is None:
+        # A broken link is replaced right away (second attempt) rather than at the next poll,
+        # because the lights are unavailable - and can't be controlled - until we reconnect.
+        for attempt in range(2):
+            if not self.is_connected() and not await self._async_connect_device():
+                self._mark_all_unavailable()
+                raise UpdateFailedUnreachable('Could not connect to any Zengge light in Bluetooth range')
+
+            device = self._connected_bluetooth_device
             try:
-                async with async_timeout.timeout(60):
-                    # Scan for devices and get try to determine there RSSI
-                    await self._async_get_devices_rssi()
-            except Exception as e:
-                _LOGGER.warning('[%s] Fetching RSSI failed - [%s] %s', self.mesh_name, type(e).__name__, e)
-        _LOGGER.info('zenggemesh async update data 4...')
-        try:
-            async with async_timeout.timeout(20):
-                await self.async_request_status(0xffff)
-                #await self._async_add_command_to_queue('requestStatus', {'dest': 0xffff, 'withResponse': True})
-        except Exception as e:
-            _LOGGER.info('[%s] Requesting status failed - [%s] %s', self.mesh_name, type(e).__name__, e)
-
-        # Not connected after executing command then we assume we could not connect to a device
-        if not self.is_connected():
-            # Disable all when 2nd run is also not successful
-            if not self.last_update_success:
-                self.update_status_of_all_devices_to_disabled()
-
-            raise UpdateFailed('Reconnecting to BLE device' if self.is_reconnecting() else 'No device connected')
+                async with asyncio.timeout(STATUS_TIMEOUT):
+                    await device.requestStatus()
+                break
+            except LINK_ERRORS as err:
+                _LOGGER.info('[%s] Requesting status failed, dropping connection - [%s] %s',
+                             self.mesh_name, type(err).__name__, err)
+                await self._async_connection_lost(device)
+                if attempt:
+                    raise UpdateFailed(f'Requesting status failed: {err}') from err
 
         # Give mesh time to gather status updates
-        await asyncio.sleep(.5)
+        await asyncio.sleep(STATUS_SETTLE_TIME)
 
+        offline_before = dt_util.now() - OFFLINE_AFTER
         for mesh_id, device_info in self._devices.items():
+            _LOGGER.debug('[%s][%s] RSSI: %s; last update: %s', self.mesh_name, device_info['name'],
+                          device_info['rssi'], device_info['last_update'])
+            if device_info['last_update'] is not None and device_info['last_update'] < offline_before:
+                _LOGGER.info('[%s][%s][%d] No status for %s, marking unavailable',
+                             self.mesh_name, device_info['name'], mesh_id, OFFLINE_AFTER)
+                device_info['last_update'] = None
+                self._send_to_device(mesh_id, {'state': None})
 
-            _LOGGER.info(f'[{self.mesh_name}][{device_info["name"]}] update count: {device_info["update_count"]}; request count: {device_info["status_request_count"]}; RSSI: {device_info["rssi"]}; last update: {device_info["last_update"]}')
+        return dict(self._state)
 
-            # Force status update for specific mesh_id when no new update for the last minute
-            if device_info['last_update'] is None \
-                    or device_info['last_update'] < dt_util.now() - timedelta(seconds=60):
-                _LOGGER.info('[%s][%s][%d] async_update: Requested status of', self.mesh_name, device_info['name'], mesh_id)
-
-                self._devices[mesh_id]['status_request_count'] += 1
-                async with async_timeout.timeout(20):
-                    await self.async_request_status(mesh_id)
-                    #await self._async_add_command_to_queue('requestStatus', {'dest': mesh_id, 'withResponse': True}, True)
-
-                # Give mesh time to gather status updates
-                await asyncio.sleep(.5)
-
-            # Disable devices we didn't get a response the last 90 seconds
-            if self._devices[mesh_id]['last_update'] is not None \
-                    and self._devices[mesh_id]['last_update'] < dt_util.now() - timedelta(seconds=90):
-                self._devices[mesh_id]['callback']({'state': None})
-                self._devices[mesh_id]['last_update'] = None
-                self._devices[mesh_id]['update_count'] = 0
-                # Device offline then we assume it's also out-of-range (device that's not always powered on for instance)
-                if self._devices[mesh_id]['rssi'] > -9999:
-                    self._devices[mesh_id]['rssi'] = -9999
-
-        return self._state
-
-    def update_status_of_all_devices_to_disabled(self):
-        _LOGGER.info("------***------All devices disabled------***------")
-        for mesh_id, device_info in self._devices.items():
-            if device_info['last_update'] is not None:
-                device_info['callback']({'state': None})
-                self._devices[mesh_id]['last_update'] = None
-                self._devices[mesh_id]['update_count'] = 0
-
-    async def _async_update_mesh_state(self):
-        if not self.is_connected() and not self.is_reconnecting():
-            self._state['connected_device'] = None
-
-        for update_callback, _ in list(self._listeners.values()):
-            update_callback()
+    # ------------------------------------------------------------------ status
 
     @callback
     def mesh_status_callback(self, status):
-        if 'mesh_id' not in status or status['mesh_id'] not in self._devices:
-            _LOGGER.info('[%s] Status feedback of unknown device - [%s]',
-                         self.mesh_name, status['mesh_id'] if 'mesh_id' in status else 'unknown')
+        mesh_id = status.get('mesh_id')
+        if mesh_id not in self._devices:
+            _LOGGER.debug('[%s] Status feedback of unknown device - [%s]', self.mesh_name, mesh_id)
             return
 
-        _LOGGER.info('[%s][%s][%d] mesh_status_callback(%s)',
-                      self.mesh_name, self._devices[status['mesh_id']]['name'], status['mesh_id'], status)
+        _LOGGER.debug('[%s][%s][%d] mesh_status_callback(%s)',
+                      self.mesh_name, self._devices[mesh_id]['name'], mesh_id, status)
+        self._devices[mesh_id]['last_update'] = dt_util.now()
+        self._send_to_device(mesh_id, status)
 
-        #if status['type'] != 'status':
-        #    _LOGGER.info('[%s][%s][%d] skipping all non status callbacks',
-        #              self.mesh_name, self._devices[status['mesh_id']]['name'], status['mesh_id'])
-        #    return
+    @callback
+    def _send_to_device(self, mesh_id: int, status: dict) -> None:
+        if (callback_func := self._devices[mesh_id]['callback']) is not None:
+            callback_func(status)
 
-        self._devices[status['mesh_id']]['callback'](status)
+    @callback
+    def _mark_all_unavailable(self) -> None:
+        for mesh_id, device_info in self._devices.items():
+            device_info['last_update'] = None
+            self._send_to_device(mesh_id, {'state': None})
 
-        self._devices[status['mesh_id']]['last_update'] = dt_util.now()
-        self._devices[status['mesh_id']]['update_count'] += 1
+    # ------------------------------------------------------------------ commands
 
-    async def async_request_status(self, mesh_id: int):
-        await self._connected_bluetooth_device.requestStatus(mesh_id)
+    async def _async_command(self, command: Callable[[ZenggeMeshLight], Awaitable[None]]) -> None:
+        """Run a command on the connected light, connecting first and retrying once on a link error."""
+        last_error: Exception | None = None
+        for _ in range(2):
+            if self._shutdown:
+                raise HomeAssistantError('Zengge mesh is shutting down')
+            if not self.is_connected() and not await self._async_connect_device():
+                raise HomeAssistantError('Could not connect to any Zengge light in Bluetooth range')
+            device = self._connected_bluetooth_device
+            try:
+                await command(device)
+                return
+            except LINK_ERRORS as err:
+                last_error = err
+                _LOGGER.info('[%s] Command failed, reconnecting - [%s] %s', self.mesh_name, type(err).__name__, err)
+                await self._async_connection_lost(device)
+        raise HomeAssistantError(f'Zengge command failed: {last_error}') from last_error
 
     async def async_on(self, mesh_id: int):
-        await self._connected_bluetooth_device.on(mesh_id)
+        await self._async_command(lambda device: device.on(mesh_id))
 
-    async def async_off(self, mesh_id: int, _attempt: int = 0):
-        await self._connected_bluetooth_device.off(mesh_id)
+    async def async_off(self, mesh_id: int):
+        await self._async_command(lambda device: device.off(mesh_id))
 
-    async def async_set_color(self, mesh_id: int, r: int, g: int, b: int, _attempt: int = 0):
-        await self._connected_bluetooth_device.setColor(r,g,b,mesh_id)
+    async def async_set_color(self, mesh_id: int, r: int, g: int, b: int):
+        await self._async_command(lambda device: device.setColor(r, g, b, mesh_id))
 
-    async def async_set_color_brightness(self, mesh_id: int, brightness: int, _attempt: int = 0):
-        await self._connected_bluetooth_device.setColorBrightness(brightness,mesh_id)
+    async def async_set_brightness(self, mesh_id: int, brightness: int):
+        await self._async_command(lambda device: device.setBrightness(brightness, mesh_id))
 
-    async def async_set_white_temperature(self, mesh_id: int, white_temperature: int, _attempt: int = 0):
-        await self._connected_bluetooth_device.setWhiteTemperature(white_temperature,mesh_id)
+    async def async_set_white_temperature(self, mesh_id: int, white_temperature: int, brightness: int):
+        await self._async_command(lambda device: device.setWhiteTemperature(white_temperature, brightness, mesh_id))
 
-    async def async_set_white_brightness(self, mesh_id: int, brightness: int, _attempt: int = 0):
-        await self._connected_bluetooth_device.setWhiteBrightness(brightness,mesh_id)
+    # ------------------------------------------------------------------ connection
+
+    def _update_rssi(self) -> None:
+        """Read the RSSI of every light from Home Assistant's Bluetooth advertisement cache."""
+        seen = {
+            service_info.address.upper(): service_info.rssi
+            for service_info in bluetooth.async_discovered_service_info(self.hass, connectable=True)
+        }
+        for device_info in self._devices.values():
+            device_info['rssi'] = seen.get(device_info['mac']) if device_info['mac'] else None
+        self._state['last_rssi_check'] = dt_util.now()
+
+    async def _async_connect_device(self) -> bool:
+        """Connect to the light with the best signal. Returns True when connected."""
+        async with self._connect_lock:
+            if self.is_connected():
+                return True
+            if self._shutdown:
+                return False
+
+            self._update_rssi()
+            candidates = sorted(
+                (info for info in self._devices.values() if info['rssi'] is not None),
+                key=lambda info: info['rssi'],
+                reverse=True,
+            )
+            if not candidates:
+                _LOGGER.info('[%s] None of the lights is advertising to a connectable Bluetooth adapter', self.mesh_name)
+
+            for device_info in candidates:
+                device = ZenggeMeshLight(
+                    device_info['mac'],
+                    self._mesh_name,
+                    self._mesh_password,
+                    hass=self.hass,
+                    disconnect_callback=self._on_device_disconnected,
+                    status_callback=self.mesh_status_callback,
+                )
+                _LOGGER.info('[%s][%s][%s] Trying to connect (RSSI %s)',
+                             self.mesh_name, device_info['name'], device_info['mac'], device_info['rssi'])
+                try:
+                    async with asyncio.timeout(CONNECT_TIMEOUT):
+                        await device.connect()
+                except Exception as err:
+                    _LOGGER.info('[%s][%s][%s] Failed to connect, trying next device - [%s] %s',
+                                 self.mesh_name, device_info['name'], device_info['mac'], type(err).__name__, err)
+                    continue
+
+                if self._shutdown:
+                    await device.disconnect()
+                    return False
+
+                self._connected_bluetooth_device = device
+                self._state['connected_device'] = device_info['name']
+                self._state['last_connection'] = dt_util.now()
+                _LOGGER.info('[%s][%s][%s] Connected', self.mesh_name, device_info['name'], device_info['mac'])
+                self.async_update_listeners()
+                return True
+
+            self.async_update_listeners()
+            return False
+
+    @callback
+    def _on_device_disconnected(self, device: ZenggeMeshLight) -> None:
+        """Bluetooth link dropped (called by the light's disconnect callback)."""
+        if device is not self._connected_bluetooth_device:
+            return  # An old connection; the current one is fine.
+        self._connection_gone()
+
+        async def _async_reconnect() -> None:
+            await device.disconnect()  # release the dropped client
+            if not self._shutdown:
+                # Reconnect now rather than at the next poll.
+                await self.async_request_refresh()
+
+        self.config_entry.async_create_background_task(self.hass, _async_reconnect(), f'{DOMAIN} reconnect')
+
+    async def _async_connection_lost(self, device: ZenggeMeshLight) -> None:
+        """We found the link to be broken: close it and mark the mesh disconnected."""
+        if device is self._connected_bluetooth_device:
+            self._connection_gone()
+        await device.disconnect()
+
+    @callback
+    def _connection_gone(self) -> None:
+        _LOGGER.info('[%s] Lost connection to the mesh', self.mesh_name)
+        self._connected_bluetooth_device = None
+        self._state['connected_device'] = None
+        self._mark_all_unavailable()
+        self.async_update_listeners()
 
     async def _disconnect_current_device(self):
-        if not self._connected_bluetooth_device:
-            return
-        try:
-            device = self._connected_bluetooth_device
-            self._connected_bluetooth_device = None
-            async with async_timeout.timeout(10):
-                await device.disconnect()
-        except Exception as e:
-            _LOGGER.exception('[%s] Failed to disconnect [%s] %s', self.mesh_name, type(e).__name__, e)
-
-        await self._async_update_mesh_state()
+        device, self._connected_bluetooth_device = self._connected_bluetooth_device, None
+        self._state['connected_device'] = None
+        if device is not None:
+            await device.disconnect()
+        self.async_update_listeners()
 
     async def async_shutdown(self):
-        _LOGGER.info('[%s] Shutdown mesh', self.mesh_name)
+        """Stop polling and close the Bluetooth connection (on unload and on Home Assistant stop)."""
+        _LOGGER.debug('[%s] Shutdown mesh', self.mesh_name)
         self._shutdown = True
-        return await self._disconnect_current_device()
-    
-    async def async_refresh(self):
-        await self._async_get_devices_rssi()
-
-    async def _async_add_command_to_queue(self, command: str, params, allow_to_fail: bool = False):
-        _LOGGER.info('[%s] Queue command %s %s', self.mesh_name, command, params)
-
-        if not self._command_tread.is_alive():
-            raise UpdateFailed("Command tread died!")
-
-        done = False
-
-        def command_executed():
-            nonlocal done
-            done = True
-
-        self._queue.put({
-            'command': command,
-            'params': params,
-            'callback': command_executed,
-            'allow_to_fail': allow_to_fail
-        })
-        while not done:
-            await asyncio.sleep(.01)
-
-    def _process_command_queue(self):
-        while not self._shutdown:
-
-            _LOGGER.debug('[%s] get item from queue', self.mesh_name)
-            command = self._queue.get()
-            _LOGGER.debug('[%s] process 0/%d - %s', self.mesh_name, self._queue.qsize(), command)
-            try:
-                tries = 0
-                while not self._call_command(command) and tries < 3:
-                    tries = tries + 1
-                    _LOGGER.warning('[%s] Command failed, retry %s', self.mesh_name, tries)
-
-            except Exception as e:
-                _LOGGER.error('[%s] Command failed and skipped - [%s] %s', self.mesh_name, type(e).__name__, e)
-                asyncio.run_coroutine_threadsafe(
-                    self._disconnect_current_device(), self.hass.loop
-                ).result()
-
-            if 'callback' in command:
-                command['callback']()
-
-            self._queue.task_done()
-
-    def _call_command(self, command) -> bool:
-        self._connect_device()
-        if not self.is_connected():
-            return False
-
-        failed = False
-        try:
-            # Call command
-            if isinstance(command['params'], tuple):
-                result = getattr(self._connected_bluetooth_device, command['command'])(*command['params'])
-            else:
-                result = getattr(self._connected_bluetooth_device, command['command'])(**command['params'])
-            _LOGGER.debug(f'[{self.mesh_name}] Send command {command["command"]} got result {result}')
-        except Exception as e:
-            _LOGGER.exception('[%s] Command failed, re-connecting for new attempt - [%s] %s', self.mesh_name, type(e).__name__, e)
-            result = None
-            failed = True
-
-        _LOGGER.debug('[%s] Command result: %s', self.mesh_name, result)
-
-        # We always expect result else we assume command wasn't successful
-        if result is None and not command['allow_to_fail'] and not failed:
-            _LOGGER.warning('[%s] Timeout executing command, probably Bluetooth connection is lost/frozen, re-connecting', self.mesh_name)
-            failed = True
-
-        if failed:
-            asyncio.run_coroutine_threadsafe(
-                self._disconnect_current_device(), self.hass.loop
-            ).result()
-
-        # Only report failure for commands that we do not allow to fail (status updates are for example commands we allow to fail)
-        if failed and not command['allow_to_fail']:
-            return False
-
-        return True
-
-    def _connect_device(self):
-        asyncio.run_coroutine_threadsafe(
-            self._async_connect_device(), self.hass.loop
-        ).result()
-
-    async def _async_connect_device(self):
-        _LOGGER.info('zenggemesh async connect device...')
-        while self.is_reconnecting():
-            await asyncio.sleep(.01)
-        if self.is_connected():
-            return
-        for mesh_id, device_info in self._getConnectableDevices():
-            if device_info['mac'] is None:
-                continue
-            ble_device = bluetooth.async_ble_device_from_address(self.hass, device_info['mac'])
-            device = ZenggeMeshLight(device_info['mac'], ble_device, self._mesh_name, self._mesh_password)
-            try:
-                _LOGGER.info("[%s][%s][%s] Trying to connect", self.mesh_name, device_info['name'], device.mac)
-                async with async_timeout.timeout(30):
-                    if await device.connect():
-                        self._connected_bluetooth_device = device
-                        self._state['connected_device'] = device_info['name']
-                        self._state['last_connection'] = dt_util.now()
-                        await self._async_update_mesh_state()
-                        _LOGGER.info("[%s][%s][%s] Connected", self.mesh_name, device_info['name'], device.mac)
-                        break
-                    else:
-                        _LOGGER.info("[%s][%s][%s] Could not connect", self.mesh_name, device_info['name'], device.mac)
-            except Exception as e:
-                _LOGGER.info('[%s][%s][%s] Failed to connect, trying next device [%s] %s',
-                                  self.mesh_name, device_info['name'], device.mac, type(e).__name__, e)
-
-            _LOGGER.info('[%s][%s][%s] Setting up Bluetooth connection failed, making sure Bluetooth device stops trying', self.mesh_name, device_info['name'], device.mac)
-
-            await device.stop()
-
-        _LOGGER.info('zenggemesh async connect device 4...')
-
-        if self._connected_bluetooth_device is not None:
-            self._connected_bluetooth_device.status_callback = self.mesh_status_callback
-        else:
-            # Force new RSSI check no device we could connect to
-            self._state['last_rssi_check'] = None
-            await self._async_update_mesh_state()
-
-    def _getConnectableDevices(self):
-        # Sort devices by rssi and only return devices with a RSSI that could be in range
-        return filter(lambda device: device[1]['rssi'] > -9999, sorted(self._devices.items(), key=lambda t: t[1]['rssi'], reverse=True))
-
-    async def _async_get_devices_rssi(self):
-        if self._scanning_devices:
-            _LOGGER.info(f'[{self.mesh_name}] Already scanning for devices')
-            return
-
-        _LOGGER.info(f'[{self.mesh_name}] Search for Zengge devices to find closest (best RSSI value) device')
-
-        self._scanning_devices = True
-
-        devices = bluetooth.async_discovered_service_info(self.hass).mapping
-        _LOGGER.debug(f'[{self.mesh_name}] Scan result: {repr(devices.keys())}')
-
-        for mesh_id, device_info in self._devices.items():
-            if device_info['mac'].upper() in devices.keys() and devices.get(device_info['mac'].upper()).rssi is not None:
-                _LOGGER.info('[%s][%s][%s] Bluetooth scan returns RSSI value = %s', self.mesh_name, device_info['name'],
-                             device_info['mac'], devices.get(device_info['mac'].upper()).rssi)
-                self._devices[mesh_id]['rssi'] = devices.get(device_info['mac'].upper()).rssi
-
-            elif device_info['mac'].upper() in devices.keys():
-                _LOGGER.info('[%s][%s][%s] Bluetooth scan returns no RSSI value', self.mesh_name, device_info['name'], device_info['mac'])
-                self._devices[mesh_id]['rssi'] = -99999
-
-            else:
-                _LOGGER.info('[%s][%s][%s] Device NOT found during Bluetooth scan', self.mesh_name, device_info['name'], device_info['mac'])
-                self._devices[mesh_id]['rssi'] = -999999
-
-        self._state['last_rssi_check'] = dt_util.now()
-        await self._async_update_mesh_state()
-
-        self._scanning_devices = False
+        await super().async_shutdown()
+        await self._disconnect_current_device()

@@ -4,13 +4,13 @@ from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.backends import default_backend
 import binascii
 import requests
-import asyncio
 import hashlib
-import urllib
-import json
+import urllib.parse
 import uuid
 import time
-import aiohttp
+
+#: Seconds to wait for the Zengge cloud before giving up.
+REQUEST_TIMEOUT = 15
 
 MAGICHUE_COUNTRY_SERVERS = [{'nationName': 'Australian', 'nationCode': 'AU', 'serverApi': 'oameshcloud.magichue.net:8081/MeshClouds/', 'brokerApi': 'oa.meshbroker.magichue.net'}, {'nationName': 'Avalon', 'nationCode': 'AL', 'serverApi': 'ttmeshcloud.magichue.net:8081/MeshClouds/', 'brokerApi': 'tt.meshbroker.magichue.net'}, {'nationName': 'China', 'nationCode': 'CN', 'serverApi': 'cnmeshcloud.magichue.net:8081/MeshClouds/', 'brokerApi': 'cn.meshbroker.magichue.net'}, {'nationName': 'England', 'nationCode': 'GB', 'serverApi': 'eumeshcloud.magichue.net:8081/MeshClouds/', 'brokerApi': 'eu.meshbroker.magichue.net'}, {'nationName': 'Espana', 'nationCode': 'ES', 'serverApi': 'eumeshcloud.magichue.net:8081/MeshClouds/', 'brokerApi': 'eu.meshbroker.magichue.net'}, {'nationName': 'France', 'nationCode': 'FR', 'serverApi': 'eumeshcloud.magichue.net:8081/MeshClouds/', 'brokerApi': 'eu.meshbroker.magichue.net'}, {'nationName': 'Germany', 'nationCode': 'DE', 'serverApi': 'eumeshcloud.magichue.net:8081/MeshClouds/', 'brokerApi': 'eu.meshbroker.magichue.net'}, {'nationName': 'Italy', 'nationCode': 'IT', 'serverApi': 'eumeshcloud.magichue.net:8081/MeshClouds/', 'brokerApi': 'eu.meshbroker.magichue.net'}, {'nationName': 'Japan', 'nationCode': 'JP', 'serverApi': 'dymeshcloud.magichue.net:8081/MeshClouds/', 'brokerApi': 'dy.meshbroker.magichue.net'}, {'nationName': 'Russia', 'nationCode': 'RU', 'serverApi': 'eumeshcloud.magichue.net:8081/MeshClouds/', 'brokerApi': 'eu.meshbroker.magichue.net'}, {'nationName': 'United States', 'nationCode': 'US', 'serverApi': 'usmeshcloud.magichue.net:8081/MeshClouds/', 'brokerApi': 'us.meshbroker.magichue.net'}]
 MAGICHUE_COUNTRY_SERVER = MAGICHUE_COUNTRY_SERVERS[10]['serverApi']
@@ -68,12 +68,13 @@ class ZenggeConnect:
             'Accept-Encoding': 'gzip'
         }
 
-        response = requests.post(MAGICHUE_CONNECTURL + MAGICHUE_USER_LOGIN_ENDPOINT, headers=headers, json=payload)
+        response = requests.post(MAGICHUE_CONNECTURL + MAGICHUE_USER_LOGIN_ENDPOINT, headers=headers, json=payload,
+                                 timeout=REQUEST_TIMEOUT)
+        body = self._json(response, 'Login')
+        if not body.get('ok', True):
+            raise Exception('Login failed - %s' % body.get('err_msg', 'unknown error'))
 
-        if response.status_code != 200:
-            raise Exception('Login failed - %s' % response.json()['error'])
-
-        responseJSON = response.json()['result']
+        responseJSON = body['result']
         self._user_id = responseJSON['userId']
         self._auth_token = responseJSON['auth_token']
         self._device_secret = responseJSON['deviceSecret']
@@ -91,15 +92,29 @@ class ZenggeConnect:
                 'Accept-Encoding': 'gzip'
             }
 
-            response = requests.get(MAGICHUE_CONNECTURL + MAGICHUE_GET_MESH_ENDPOINT + urllib.parse.quote_plus(self._user_id), headers=headers)
-            if response.status_code != 200:
-                raise Exception('Loading data failed - %s' % response.json()['error'])
-            self._mesh = response.json()['result'][0]
+            response = requests.get(MAGICHUE_CONNECTURL + MAGICHUE_GET_MESH_ENDPOINT + urllib.parse.quote_plus(self._user_id),
+                                    headers=headers, timeout=REQUEST_TIMEOUT)
+            places = self._json(response, 'Loading mesh data')['result']
+            if not places:
+                raise Exception('No mesh (place) found in this Zengge account')
+            self._mesh = places[0]
             return self._mesh
         else:
-            raise Exception('No login session detected! - %s' % response.json()['error'])
+            raise Exception('No login session detected!')
 
-    async def devices(self):
+    @staticmethod
+    def _json(response: requests.Response, what: str) -> dict:
+        """Return the JSON body, raising a readable error on HTTP failures."""
+        try:
+            body = response.json()
+        except ValueError:
+            body = {}
+        if response.status_code != 200:
+            raise Exception('%s failed - HTTP %s %s' % (what, response.status_code, body.get('error') or body.get('err_msg') or ''))
+        return body
+
+    def devices(self):
+        """Fetch the device list of the mesh (blocking; run it in an executor)."""
         if self._auth_token is not None and self._user_id is not None:
             headers = {
                 'User-Agent': 'HaoDeng/1.5.7(ANDROID,10,en-US)',
@@ -114,14 +129,10 @@ class ZenggeConnect:
             MAGICHUE_GET_MESH_DEVICES_ENDPOINTNEW = MAGICHUE_GET_MESH_DEVICES_ENDPOINT.replace("placeUniID=","placeUniID=" + placeUniID)
             MAGICHUE_GET_MESH_DEVICES_ENDPOINTNEW = MAGICHUE_GET_MESH_DEVICES_ENDPOINTNEW.replace("userId=","userId="+urllib.parse.quote_plus(self._user_id))
 
-            #response = requests.get(MAGICHUE_CONNECTURL + MAGICHUE_GET_MESH_DEVICES_ENDPOINTNEW, headers=headers)
-            async with aiohttp.ClientSession() as session:
-                async with session.get(MAGICHUE_CONNECTURL + MAGICHUE_GET_MESH_DEVICES_ENDPOINTNEW, headers=headers) as response:
-                    if response.status != 200: #Previous code:   if response.status_code != 200:
-                        raise Exception('Device retrieval for mesh failed - %s' % response.json()['error'])
-                    else:
-                        responseJSON = (await response.json())['result'] #Previous Code:  responseJSON = response.json()['result'] #Previous Code:  
-                        self._mesh.update({'devices':responseJSON})
-                        return responseJSON
+            response = requests.get(MAGICHUE_CONNECTURL + MAGICHUE_GET_MESH_DEVICES_ENDPOINTNEW, headers=headers,
+                                    timeout=REQUEST_TIMEOUT)
+            responseJSON = self._json(response, 'Device retrieval for mesh')['result'] or []
+            self._mesh.update({'devices': responseJSON})
+            return responseJSON
         else:
-            raise Exception('No login session detected! - %s' % response.json()['error'])
+            raise Exception('No login session detected!')

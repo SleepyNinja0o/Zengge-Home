@@ -2,9 +2,9 @@
   "title": "Zengge Mesh lights",
   "config": {
     "step": {
-      "import_select" :{
+      "import_select": {
         "title": "Select import method",
-        "description": "Select an input method to import devices intp HA",
+        "description": "Select an input method to import devices into HA",
         "data": {
           "type": "Import Type"
         }
@@ -55,7 +55,8 @@
       "single_instance_allowed": "[%key:common::config_flow::abort::single_instance_allowed%]",
       "no_devices_found": "[%key:common::config_flow::abort::no_devices_found%]",
       "device_not_found": "Could not connect to device",
-      "finished_test": "Test finished!"
+      "finished_test": "Test finished!",
+      "already_configured": "This Zengge mesh is already configured"
     }
   }
 }
