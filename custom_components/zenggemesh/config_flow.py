@@ -207,14 +207,6 @@ class ZenggeMeshFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
                 _LOGGER.warning('Skipped device, missing displayName - %s', device)
                 continue
 
-            if 'modelName' not in device:
-                device['modelName'] = 'unknown'
-            if 'vendor' not in device:
-                device['vendor'] = 'unknown'
-            if 'firmwareRevision' not in device:
-                device['firmwareRevision'] = 'unknown'
-            if 'versionNum' not in device:
-                device['versionNum'] = None
             if device['deviceType'] == 65:
                 typeStr = 'light|color|temperature|dimming'
             else:
@@ -225,10 +217,11 @@ class ZenggeMeshFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
                 'mesh_id': int(device['meshAddress']),
                 'name': device['displayName'],
                 'mac': device['macAddress'],
-                'model': device['modelName'],
-                'manufacturer': device['vendor'],
-                'firmware': device['firmwareRevision'],
-                'hardware': device['versionNum'],
+                # Missing fields stay None so Home Assistant shows nothing instead of "unknown".
+                'model': device.get('modelName'),
+                'manufacturer': device.get('vendor'),
+                'firmware': device.get('firmwareRevision'),
+                'hardware': device.get('versionNum'),
                 'type': typeStr
             })
 

@@ -58,13 +58,18 @@ async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities: AddE
             int(device[CONF_MESH_ID]),
             device[CONF_NAME],
             supported_color_modes,
-            device.get(CONF_MANUFACTURER),
-            device.get(CONF_MODEL),
-            device.get(CONF_FIRMWARE),
+            _known(device.get(CONF_MANUFACTURER)) or 'Zengge',
+            _known(device.get(CONF_MODEL)),
+            _known(device.get(CONF_FIRMWARE)),
         ))
         _LOGGER.debug('Setup light [%s] %s', device[CONF_MESH_ID], device[CONF_NAME])
 
     async_add_entities(lights)
+
+
+def _known(value: str | None) -> str | None:
+    """Drop the 'unknown' placeholder older versions stored for missing cloud fields."""
+    return None if value in (None, '', 'unknown') else value
 
 
 def convert_value_to_available_range(value, min_from, max_from, min_to, max_to) -> int:

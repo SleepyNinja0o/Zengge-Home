@@ -33,9 +33,9 @@ DATA = {"mesh_name": "meshname", "mesh_password": "meshpass", "mesh_key": "ltk",
 L1, L2 = "light.lamp_1", "light.lamp_2"
 
 
-async def setup(hass: HomeAssistant) -> MockConfigEntry:
+async def setup(hass: HomeAssistant, data=DATA) -> MockConfigEntry:
     hass.config.components.update({"bluetooth", "bluetooth_adapters"})
-    entry = MockConfigEntry(domain=DOMAIN, data=DATA, unique_id="meshname")
+    entry = MockConfigEntry(domain=DOMAIN, data=data, unique_id="meshname")
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done(wait_background_tasks=True)
@@ -118,6 +118,16 @@ async def test_setup_status_and_devices(hass, env, caplog):
     assert hub and lamp and lamp.via_device_id == hub.id
     assert "via_device" not in caplog.text and "CONN_CLASS" not in caplog.text
     assert not errors(caplog), caplog.text
+
+
+async def test_unknown_placeholders_hidden(hass, env):
+    """Entries made by older versions stored 'unknown' for missing cloud fields."""
+    device = {**DEVICES[0], "model": "unknown", "manufacturer": "unknown", "firmware": "unknown"}
+    entry = await setup(hass, {**DATA, "devices": [device]})
+    reg = dr.async_get(hass)
+    lamp = next(d for d in dr.async_entries_for_config_entry(reg, entry.entry_id)
+                if (DOMAIN, "zenggemesh-1") in d.identifiers)
+    assert (lamp.model, lamp.manufacturer, lamp.sw_version) == (None, "Zengge", None)
 
 
 async def test_commands(hass, env, caplog):
@@ -282,4 +292,5 @@ async def test_config_flow(hass, env):
         assert result["reason"] == "already_configured"
     entry = hass.config_entries.async_entries(DOMAIN)[0]
     assert [d["mac"] for d in entry.data["devices"]] == [MAC1]
+    assert entry.data["devices"][0]["model"] is None  # not the text "unknown"
     assert entry.unique_id == "meshname"
