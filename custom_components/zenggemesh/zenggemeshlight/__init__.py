@@ -272,9 +272,37 @@ class ZenggeMeshLight:
         await self._write(STATUS_CHAR_UUID, self._packet(0x01, b''))
         await asyncio.sleep(.3)
         async with asyncio.timeout(GATT_TIMEOUT):
-            await self.client.start_notify(STATUS_CHAR_UUID, self._handleNotification)
+            try:
+                await self.client.start_notify(STATUS_CHAR_UUID, self._handleNotification)
+            except BleakError as err:
+                if 'client config descriptor' not in str(err) or not await self._start_notify_without_cccd():
+                    raise
         self._notify_enabled = True
         logger.debug('[%s][%s] Notify enabled', self.mesh_name, self.mac)
+
+    async def _start_notify_without_cccd(self) -> bool:
+        """Subscribe on an ESPHome Bluetooth proxy without writing a CCCD.
+
+        Telink lights have no client config descriptor on the status characteristic; they
+        enable notifications through the 0x01 write instead. Recent ESPHome proxies insist on
+        writing that descriptor and undo the subscription when it is missing, so register
+        the subscription on the proxy directly. Returns False when not on such a proxy.
+        """
+        backend = getattr(self.client, '_backend', None)
+        proxy = getattr(backend, '_client', None)
+        address = getattr(backend, '_address_as_int', None)
+        cancels = getattr(backend, '_notify_cancels', None)
+        start = getattr(proxy, 'bluetooth_gatt_start_notify', None)
+        characteristic = self.client.services.get_characteristic(STATUS_CHAR_UUID)
+        if address is None or not isinstance(cancels, dict) or not callable(start) or characteristic is None:
+            return False
+        logger.debug('[%s][%s] No CCCD on status characteristic, subscribing on proxy only',
+                     self.mesh_name, self.mac)
+        handle = characteristic.handle
+        cancels[handle] = await start(
+            address, handle, lambda _handle, data: self._handleNotification(characteristic, data), GATT_TIMEOUT
+        )
+        return True
 
     def _on_disconnected(self, client: BleakClient) -> None:
         if client is not self.client:
