@@ -120,6 +120,19 @@ async def test_setup_status_and_devices(hass, env, caplog):
     assert not errors(caplog), caplog.text
 
 
+async def test_esphome_proxy_without_cccd(hass, env, caplog):
+    """ESPHome proxies refuse start_notify on Telink lights; status must still arrive."""
+    env.esphome = True
+    entry = await setup(hass)
+    assert [c.mac for c in env.connected()] == [MAC1]
+    assert 17 in env.clients[0]._backend._notify_cancels
+
+    notify(hass, entry, (1, 1, 40, 0, 20))
+    await hass.async_block_till_done()
+    assert hass.states.get(L1).state == STATE_ON
+    assert not errors(caplog), caplog.text
+
+
 async def test_unknown_placeholders_hidden(hass, env):
     """Entries made by older versions stored 'unknown' for missing cloud fields."""
     device = {**DEVICES[0], "model": "unknown", "manufacturer": "unknown", "firmware": "unknown"}

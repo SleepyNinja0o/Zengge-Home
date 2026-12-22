@@ -33,6 +33,9 @@ class FakeClient:
         self.disconnect_calls = 0
         self.hang = False
         self.fail = False
+        if env.esphome:
+            self._backend = FakeProxyBackend(self)
+            self.services = SimpleNamespace(get_characteristic=lambda uuid: SimpleNamespace(handle=17))
 
     async def write_gatt_char(self, uuid, data, response=None):
         if self.hang:
@@ -45,6 +48,10 @@ class FakeClient:
         return bytes([self.env.login_reply.get(self.mac, 0x0D)]) + bytes(range(1, 9))
 
     async def start_notify(self, uuid, callback):
+        if self.env.esphome:
+            # What bleak-esphome raises for Telink lights (they have no CCCD)
+            raise BleakError(f"proxy: {self.mac}: Characteristic {uuid} "
+                             "does not have a characteristic client config descriptor.")
         self.notify = callback
 
     async def disconnect(self):
@@ -59,6 +66,20 @@ class FakeClient:
         self.dcb(self)
 
 
+class FakeProxyBackend:
+    """Stands in for bleak-esphome's client behind an ESPHome Bluetooth proxy."""
+
+    def __init__(self, client: FakeClient):
+        self._address_as_int = 1
+        self._notify_cancels = {}
+
+        async def bluetooth_gatt_start_notify(address, handle, callback, timeout):
+            client.notify = lambda _char, data: callback(handle, data)
+            return lambda: None
+
+        self._client = SimpleNamespace(bluetooth_gatt_start_notify=bluetooth_gatt_start_notify)
+
+
 @dataclass
 class Env:
     #: address -> RSSI of advertising lights
@@ -67,6 +88,8 @@ class Env:
     login_reply: dict[str, int] = field(default_factory=dict)
     clients: list[FakeClient] = field(default_factory=list)
     connect_delay: float = 0
+    #: connect through a (fake) ESPHome Bluetooth proxy
+    esphome: bool = False
 
     def connected(self) -> list[FakeClient]:
         return [c for c in self.clients if c.is_connected]
