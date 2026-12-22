@@ -10,6 +10,9 @@ Control your Zengge bluetooth mesh lights from Home Assistant!
 - At least one Zengge light in Bluetooth range of that adapter
 - Your **Hao Deng** app account (used once, to import your lights)
 
+## Recommendations
+- Setup an ESPHome Bluetooth Proxy close to your Zengge lights, they do not get good distance over bluetooth.
+
 ## Install with Marketplace (recommended)
 
 1. In Home Assistant go to **Settings** → **Marketplace**
